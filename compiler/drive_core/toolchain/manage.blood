@@ -9,7 +9,9 @@
 /// Downloads use `curl` first with `gh release download` fallback (matching `.github/release/seed.sh`
 /// so unaudited `pkg/tls` stays out of `tools/bootstrap-members.txt`). Archives are verified against
 /// `SHA256SUMS.txt` fail-closed via `std.crypto.sha256` before unpacking into a same-volume staging
-/// directory and atomically renaming into `toolchains/v<ver>`. Never modifies `~/.local/bin/blood`.
+/// directory and atomically renaming into `toolchains/v<ver>`. When `gh release verify` is available,
+/// the GitHub release attestation is also checked and must list the archive SHA-256. If `gh` is
+/// missing or too old, installation keeps the SHA-256 check. Never modifies `~/.local/bin/blood`.
 namespace blood.drive_core;
 
 pub const TOOLCHAIN_DEFAULT_REPO: str = "anomalyco/blood"
@@ -170,6 +172,55 @@ priv fn tc_run_ok(argv: Vec<str>) -> bool needs { std.os.Libc } {
     match tc_run_exit_code(argv) {
         Option.Some(code) => code == 0u32,
         Option.None => false
+    }
+}
+
+priv fn tc_run_capture(argv: Vec<str>) -> Result<str, str> needs { std.os.Libc } {
+    if argv.len() == 0u64 { return Result.Err("failed to run command") }
+    provide { std.sys.SystemProcess } {
+        // argv_command discards stdout; attestation output has to be read.
+        let cmd = std.sys.command(argv[0].clone())
+        for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i].clone()) }
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            let text = "${out.stdout}${out.stderr}"
+            if exit_code(out.status) != 0u32 {
+                return Result.Err(text)
+            }
+            Result.Ok(text)
+        } catch {
+            std.sys.IoError { .. } => Result.Err("failed to run ${argv[0]}")
+        }
+    }
+}
+
+/// Check the GitHub release attestation when `gh release verify` exists.
+/// SHA-256 against `SHA256SUMS.txt` remains required either way.
+priv fn tc_verify_release_attestation(repo: str, tag: str, digest: str, archive: str) -> Result<(), str> needs { std.os.Libc } {
+    let help = tc_run_capture(["gh", "release", "verify", "--help"])
+    match help {
+        Result.Err(msg) => {
+            if msg.contains("unknown command") || msg.contains("Unknown command") || msg.contains("failed to run gh") {
+                return Result.Ok(())
+            }
+            // A present but failing `gh` that cannot describe `release verify` is treated as unavailable.
+            return Result.Ok(())
+        }
+        Result.Ok(help_text) => {
+            if help_text.contains("unknown command") || help_text.contains("Unknown command") {
+                return Result.Ok(())
+            }
+        }
+    }
+    let verify = tc_run_capture(["gh", "release", "verify", tag.clone(), "-R", repo.clone()])
+    match verify {
+        Result.Err(msg) => Result.Err("GitHub release attestation verification failed for $tag of $repo: $msg")
+        Result.Ok(text) => {
+            if !text.contains(digest) {
+                return Result.Err("release attestation for $tag of $repo does not list SHA-256 $digest for $archive")
+            }
+            Result.Ok(())
+        }
     }
 }
 
@@ -2156,7 +2207,12 @@ priv fn toolchain_install_inner(
         }
         Option.None => {}
     }
-    let _ = tc_download_file(repo, tag, archive_name, dl_dir, TC_ARCHIVE_MAX_BYTES)?
+    let _ = tc_download_file(repo.clone(), tag.clone(), archive_name.clone(), dl_dir, TC_ARCHIVE_MAX_BYTES)?
+    let archive_digest = match toolchain_parse_sha256sums(sums_text.clone(), archive_name.clone()) {
+        Result.Ok(value) => value
+        Result.Err(msg) => return Result.Err(msg)
+    }
+    tc_verify_release_attestation(repo.clone(), tag.clone(), archive_digest, archive_name.clone())?
     let installed = toolchain_install_from_local(clean, ver, platform, join_root_rel(dl_dir, archive_name), sums_text, repo)?
     match want {
         Option.Some(want_hex) => {

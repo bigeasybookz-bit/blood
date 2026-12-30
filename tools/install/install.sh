@@ -9,6 +9,9 @@
 #
 # Features:
 #   - Verifies SHA-256 against SHA256SUMS.txt fail-closed before extracting any bytes.
+#   - When `gh release verify` is available, also checks the GitHub release attestation
+#     and requires the archive SHA-256 to appear in that attestation. If `gh` is missing
+#     or too old for `gh release verify`, the installer keeps the SHA-256 check and says so.
 #   - Rejects missing, malformed, or conflicting SHA256SUMS.txt entries.
 #   - Inspects archive members (names and entry types) before extracting, rejecting
 #     absolute paths, Windows drive letters, '..' segments, and non-regular entries
@@ -38,6 +41,7 @@ usage: install.sh [options]
   --root DIR         Toolchain root directory (default: BLOOD_HOME or $HOME/.blood; note: `blood` auto-dispatch reads $HOME/.blood)
   --archive FILE     Install from a local .tar.gz archive instead of downloading (max 512 MiB)
   --checksums FILE   Local SHA256SUMS.txt to verify --archive against (max 1 MiB)
+                     Remote installs also run `gh release verify` when that command exists.
   --no-default       Install into toolchains/v<ver> without updating default/bin symlinks
   -h, --help         Show this help
 EOF
@@ -300,6 +304,21 @@ resolve_latest_version() {
   printf '%s\n' "${tag#v}"
 }
 
+download_limit_for() {
+  case "$1" in
+    SHA256SUMS.txt) printf '%s\n' 1048576 ;;
+    *) printf '%s\n' 536870912 ;;
+  esac
+}
+
+file_size_bytes() {
+  if stat -Lc %s /dev/null >/dev/null 2>&1; then
+    stat -Lc %s "$1"
+  else
+    stat -Lf %z "$1"
+  fi
+}
+
 download_asset() {
   r=$1
   tag=$2
@@ -307,18 +326,47 @@ download_asset() {
   dest_dir=$4
   dest="$dest_dir/$file"
   url="https://github.com/$r/releases/download/$tag/$file"
+  limit=$(download_limit_for "$file")
   if command -v curl >/dev/null 2>&1; then
-    if curl_fetch -fsSL --connect-timeout 30 --max-time 600 --retry 3 --retry-delay 2 -o "$dest" -- "$url"; then
+    if curl_fetch -fsSL --connect-timeout 30 --max-time 600 --max-filesize "$limit" --retry 3 --retry-delay 2 -o "$dest" -- "$url"; then
+      size=$(file_size_bytes "$dest") || die "cannot inspect downloaded $file"
+      [ "$size" -le "$limit" ] || die "$file exceeds maximum size of $limit bytes"
       return 0
     fi
     rm -f "$dest"
   fi
   if command -v gh >/dev/null 2>&1; then
     if gh release download "$tag" -R "$r" -p "$file" --dir "$dest_dir" --clobber >/dev/null 2>&1; then
+      size=$(file_size_bytes "$dest") || die "cannot inspect downloaded $file"
+      [ "$size" -le "$limit" ] || die "$file exceeds maximum size of $limit bytes"
       return 0
     fi
+    rm -f "$dest"
   fi
   die "could not download $file from release $tag of $r (tried curl and gh release download)"
+}
+
+# Verify the GitHub release attestation when `gh release verify` exists.
+# SHA-256 against SHA256SUMS.txt remains required either way.
+verify_release_attestation() {
+  r=$1
+  tag=$2
+  digest=$3
+  archive=$4
+  if ! command -v gh >/dev/null 2>&1; then
+    say "gh not found; verified SHA-256 against SHA256SUMS.txt only"
+    return 0
+  fi
+  help_out=$(gh release verify --help 2>&1) || true
+  case "$help_out" in
+    *"unknown command"*|*"Unknown command"*|*"unknown flag"*)
+      say "gh release verify is unavailable; verified SHA-256 against SHA256SUMS.txt only"
+      return 0
+      ;;
+  esac
+  verify_out=$(gh release verify "$tag" -R "$r" 2>&1) || die "GitHub release attestation verification failed for $tag of $r: $verify_out"
+  printf '%s\n' "$verify_out" | grep -F "$digest" >/dev/null || die "release attestation for $tag of $r does not list SHA-256 $digest for $archive"
+  say "GitHub release attestation verified for $tag ($archive)"
 }
 
 probe_mv_swap_flag() {
@@ -576,6 +624,9 @@ main() {
     fi
     actual=$(sha256_of "$archive_path")
     [ "$actual" = "$expected" ] || die "SHA-256 mismatch for $archive_name (got $actual, expected $expected)"
+    if [ -z "$local_archive" ]; then
+      verify_release_attestation "$repo" "v$ver" "$actual" "$archive_name"
+    fi
 
     list_tmp=$(mktemp "$work_tmp/blood-tarlist.XXXXXX")
     verb_tmp=$(mktemp "$work_tmp/blood-tarverb.XXXXXX")
