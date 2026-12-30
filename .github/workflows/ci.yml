@@ -969,10 +969,11 @@ jobs:
       # PRs pull in ~10 host-input e2e suites concurrently and can clip 120 s under CPU contention.
       BLOOD_TEST_TIMEOUT_MS: "240000"
     steps:
-      # Keep default credentials so the pull_request base `git fetch` and `git sparse-checkout disable`
-      # work when the repository is private.
+      # Do not persist the job token in .git/config: this job runs the PR compiler and PR tests.
+      # Public base fetches work without credentials; a private base retries with GH_TOKEN below.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /*
@@ -1044,8 +1045,23 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           MERGE_BASE: ${{ github.event.merge_group.base_sha }}
           OWN_FULL: ${{ needs.scope.outputs.own_full }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          fetch_base() {
+            want=$1
+            if git cat-file -e "${want}^{commit}" 2>/dev/null; then
+              return 0
+            fi
+            if GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet --depth=1 origin "$want"; then
+              return 0
+            fi
+            if [ -n "${GH_TOKEN:-}" ]; then
+              GIT_TERMINAL_PROMPT=0 git -c "http.https://github.com/.extraheader=AUTHORIZATION: bearer ${GH_TOKEN}" fetch --no-tags --quiet --depth=1 origin "$want"
+              return $?
+            fi
+            return 1
+          }
           if [ "$EVENT_NAME" = "merge_group" ]; then
             base=$MERGE_BASE
             if [ -z "$base" ]; then
@@ -1056,11 +1072,9 @@ jobs:
               echo "::error::PR-touched compiler tests: invalid merge_group base_sha '$base'"
               exit 1
             fi
-            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              if ! GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet --depth=1 origin "$base"; then
-                echo "::error::PR-touched compiler tests: failed to fetch merge_group base $base"
-                exit 1
-              fi
+            if ! fetch_base "$base"; then
+              echo "::error::PR-touched compiler tests: failed to fetch merge_group base $base"
+              exit 1
             fi
             if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
               echo "::error::PR-touched compiler tests: merge_group base $base is unavailable"
@@ -1074,7 +1088,10 @@ jobs:
               echo "::error::PR-touched compiler tests: pull_request base SHA is empty"
               exit 1
             fi
-            GIT_TERMINAL_PROMPT=0 git fetch --no-tags --quiet --depth=1 origin "$base"
+            if ! fetch_base "$base"; then
+              echo "::error::PR-touched compiler tests: failed to fetch pull_request base $base"
+              exit 1
+            fi
           fi
           git diff --name-only "$base" HEAD > "$RUNNER_TEMP/pr-all-changed.txt"
           blood --read-only-store build --dev bdev.main -o "$RUNNER_TEMP/bdev"
