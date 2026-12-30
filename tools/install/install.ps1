@@ -148,6 +148,39 @@ function Add-BloodUserPathEntry {
     }
 }
 
+function Confirm-BloodReleaseAttestation {
+    <#
+    .SYNOPSIS
+        When gh release verify is available, fail closed unless the GitHub release
+        attestation verifies and lists the archive SHA-256. If gh is missing or too
+        old, keep the SHA-256 check and say so.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$Repo,
+        [Parameter(Mandatory = $true)][string]$Tag,
+        [Parameter(Mandatory = $true)][string]$Digest,
+        [Parameter(Mandatory = $true)][string]$ArchiveFileName
+    )
+    $gh = Get-Command gh -ErrorAction SilentlyContinue
+    if ($null -eq $gh) {
+        Write-Host "gh not found; verified SHA-256 against SHA256SUMS.txt only"
+        return
+    }
+    $helpOut = & gh release verify --help 2>&1 | Out-String
+    if ($helpOut -match 'unknown command|Unknown command|unknown flag') {
+        Write-Host "gh release verify is unavailable; verified SHA-256 against SHA256SUMS.txt only"
+        return
+    }
+    $verifyOut = & gh release verify $Tag -R $Repo 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "GitHub release attestation verification failed for $Tag of ${Repo}: $verifyOut"
+    }
+    if ($verifyOut.IndexOf($Digest, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        throw "Release attestation for $Tag of $Repo does not list SHA-256 $Digest for $ArchiveFileName"
+    }
+    Write-Host "GitHub release attestation verified for $Tag ($ArchiveFileName)"
+}
+
 function Find-BloodArchiveChecksum {
     <#
     .SYNOPSIS
@@ -2448,6 +2481,9 @@ function Invoke-BloodInstall {
             throw "SHA-256 mismatch for '$archiveFileName'! Expected manifest digest $normalizedExpectedSha, got $actualSha. Aborting before extraction."
         }
         Write-Host "Verified SHA-256 ($archiveFileName): $actualSha"
+        if ($null -ne $downloadTemp) {
+            Confirm-BloodReleaseAttestation -Repo $Repo -Tag "v$resolvedVersion" -Digest $actualSha -ArchiveFileName $archiveFileName
+        }
 
         # 3. Extract into same-volume staging directory .stage-<guid>
         New-Item -ItemType Directory -Force -Path $resolvedRoot | Out-Null

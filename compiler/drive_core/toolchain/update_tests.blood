@@ -110,6 +110,21 @@ exit 0
     let gh_script = r#"#!/bin/sh
 ctrl="$BLOOD_UPDATE_TEST_CTRL"
 printf '%s\n' "$@" >> "$ctrl/gh.log"
+if [ "$1" = "release" ] && [ "$2" = "verify" ]; then
+  if [ "$3" = "--help" ]; then
+    echo "Verify that a GitHub Release has a signed attestation"
+    exit 0
+  fi
+  echo "Release verified"
+  if [ -f "$ctrl/sums.txt" ]; then
+    # Print the digest alone so the installer can match SHA256SUMS.txt.
+    awk '{print $1}' "$ctrl/sums.txt"
+  else
+    echo "missing sums" >&2
+    exit 1
+  fi
+  exit 0
+fi
 exit 1
 "#
     upd_mkdir("$root/fake-bin")?
@@ -1026,7 +1041,9 @@ test "toolchain_update_exec_with rejects SHA-256 mismatch and installs a verifie
         assert !ok_log.contains("rollout_bucket")
         assert !ok_log.contains("?")
         assert ok_log.contains(archive_name)
-        assert upd_read("$ctrl/gh.log")? == ""
+        let gh_log = upd_read("$ctrl/gh.log")?
+        assert gh_log.contains("verify")
+        assert !gh_log.contains("download")
     }
 }
 

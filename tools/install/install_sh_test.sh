@@ -18,6 +18,33 @@ tmp=$tmp_phys
 tmp_re=$(printf '%s\n' "$tmp" | sed 's/\\/\\\\/g; s/[.[*^$]/\\&/g')
 TMPDIR=$tmp; export TMPDIR
 
+# Hide a host `gh` that can talk to GitHub. Remote-download cases use example-org
+# fixtures, so a real `gh release verify` would fail closed. Individual tests that
+# need a failing `gh` still prepend their own fake ahead of this one.
+mkdir -p "$tmp/attest-bin"
+cat > "$tmp/attest-bin/gh" <<'ATTEST_GH'
+#!/bin/sh
+if [ "$1" = "release" ] && [ "$2" = "verify" ]; then
+  if [ "$3" = "--help" ]; then
+    echo "Verify that a GitHub Release has a signed attestation"
+    exit 0
+  fi
+  echo "Resolved tag ${3:-} to sha1:0000000000000000000000000000000000000000"
+  echo "Loaded attestation from GitHub API"
+  echo "Release ${3:-} verified!"
+  if [ -n "${TEST_SHA:-}" ]; then
+    printf 'archive\tsha256:%s\n' "$TEST_SHA"
+  elif [ -n "${TEST_SUMS:-}" ]; then
+    awk '{print "archive\tsha256:" $1}' "$TEST_SUMS"
+  fi
+  exit 0
+fi
+exit 1
+ATTEST_GH
+chmod +x "$tmp/attest-bin/gh"
+PATH="$tmp/attest-bin:$PATH"
+export PATH
+
 host_platform=$(uname -sm)
 case "$host_platform" in
   "Darwin arm64") host=macos-arm64 ;;
@@ -50,7 +77,7 @@ url=""
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) out=$2; shift 2 ;;
-    -w|--proto|--connect-timeout|--max-time|--retry|--retry-delay|--max-redirs) shift 2 ;;
+    -w|--proto|--connect-timeout|--max-time|--max-filesize|--retry|--retry-delay|--max-redirs) shift 2 ;;
     http://*|https://*) url=$1; shift ;;
     *) shift ;;
   esac
@@ -1520,4 +1547,70 @@ hint43="Upgrading a project? Run 'BLOOD_TOOLCHAIN=local blood rewrite --to 0.0.1
 out43c=$(HOME="$tmp/h43" sh "$INSTALLER" --version 0.0.102 --no-default --archive "$arch43m" --checksums "$tmp/SUMS43M.txt")
 ! printf '%s\n' "$out43c" | grep -qF "Upgrading a project?" || { echo "FAIL: printed upgrade hint for --no-default: $out43c" >&2; exit 1; }
 
-echo "ok: install_sh_test (43/43)"
+# 44. Failed GitHub release attestation refuses a remote install
+mkdir -p "$tmp/bin44"
+write_fake_curl "$tmp/bin44/curl" <<'CURL44'
+case "$url" in
+  */releases/download/v0.0.99/SHA256SUMS.txt)
+    cp "$TEST_SUMS" "$out"
+    ;;
+  */releases/download/v0.0.99/blood-0.0.99-*.tar.gz)
+    cp "$TEST_ARCH" "$out"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+CURL44
+cat > "$tmp/bin44/gh" <<'GH44'
+#!/bin/sh
+if [ "$1" = "release" ] && [ "$2" = "verify" ]; then
+  if [ "$3" = "--help" ]; then
+    echo "Verify that a GitHub Release has a signed attestation"
+    exit 0
+  fi
+  echo "attestation verification failed" >&2
+  exit 1
+fi
+exit 1
+GH44
+chmod +x "$tmp/bin44/gh"
+err44=$(PATH="$tmp/bin44:$PATH" TEST_SUMS="$tmp/SHA256SUMS.txt" TEST_ARCH="$arch99" \
+  HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 --repo example-org/blood --root "$tmp/r44" 2>&1 || true)
+printf '%s\n' "$err44" | grep -q "attestation verification failed" || { echo "FAIL: bad attestation was not refused: $err44" >&2; exit 1; }
+[ ! -e "$tmp/r44/toolchains/v0.0.99" ] || { echo "FAIL: left target after failed attestation" >&2; exit 1; }
+
+# 45. Attestation that omits the archive digest is refused
+mkdir -p "$tmp/bin45"
+write_fake_curl "$tmp/bin45/curl" <<'CURL45'
+case "$url" in
+  */releases/download/v0.0.99/SHA256SUMS.txt)
+    cp "$TEST_SUMS" "$out"
+    ;;
+  */releases/download/v0.0.99/blood-0.0.99-*.tar.gz)
+    cp "$TEST_ARCH" "$out"
+    ;;
+  *)
+    exit 22
+    ;;
+esac
+CURL45
+cat > "$tmp/bin45/gh" <<'GH45'
+#!/bin/sh
+if [ "$1" = "release" ] && [ "$2" = "verify" ]; then
+  if [ "$3" = "--help" ]; then
+    echo "Verify that a GitHub Release has a signed attestation"
+    exit 0
+  fi
+  echo "Release verified without the archive digest"
+  exit 0
+fi
+exit 1
+GH45
+chmod +x "$tmp/bin45/gh"
+err45=$(PATH="$tmp/bin45:$PATH" TEST_SUMS="$tmp/SHA256SUMS.txt" TEST_ARCH="$arch99" \
+  HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 --repo example-org/blood --root "$tmp/r45" 2>&1 || true)
+printf '%s\n' "$err45" | grep -q "does not list SHA-256" || { echo "FAIL: attestation missing digest was not refused: $err45" >&2; exit 1; }
+[ ! -e "$tmp/r45/toolchains/v0.0.99" ] || { echo "FAIL: left target after attestation digest miss" >&2; exit 1; }
+
+echo "ok: install_sh_test (45/45)"
